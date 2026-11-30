@@ -4,6 +4,16 @@ NetSense 的所有重要變更都記錄於此。格式依據
 [Keep a Changelog](https://keepachangelog.com/)，本專案遵循
 [語意化版本](https://semver.org/)。
 
+## [2.1.2] - 2026-11-30
+
+### Changed
+
+- **「設為 DHCP」現在是手動接管，只有明確動作才會解除。** 以前網路指紋一變（SSID / 閘道 MAC / BSSID / 主網卡 / 網卡集合 / 隧道集合）就自動恢復自動化 —— 而那恰恰是使用者要按 DHCP 救急時的網路抖動。現在自動化、健康監測、常駐動作與備援會一直停著，直到使用者點「恢復自動探測」、點探測或手動套用某條設定。托盤面板頂部常駐提醒並帶一鍵恢復按鈕；引擎視圖新增 `automation_held`，面板不必再猜。手動套用提交成功後解除接管；探測一進入就解除（即使最終報衝突或身份未讀全）。單純的網路指紋變化不會解除 —— 隧道集合本就是指紋的一段，而 IP 變化會讓 VPN 隧道重連，否則救急會被自己取消。（`frontend/popup.html`、`src-tauri/src/engine.rs`、`src-tauri/src/ipc.rs`、`src-tauri/src/main.rs`）
+
+### Added
+
+- **快速切換區每行新增「停用 / 啟用」按鈕。** `set_profile_enabled` 只翻轉那條 Profile 的 `enabled`，整份驗證後落碟並喚醒引擎；停用的那條永不命中，零命中時備援照常接管。新增兩條命令與六個 i18n key，五語齊備，命令表達 76 條、字典達 756 keys。（`frontend/popup.html`、`src-tauri/src/ipc.rs`、`src-tauri/src/i18n/`）
+
 ## [2.1.1] - 2026-11-23
 
 ### Added

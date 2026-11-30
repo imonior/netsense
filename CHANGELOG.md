@@ -4,6 +4,16 @@ All notable changes to NetSense are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.2] - 2026-11-30
+
+### Changed
+
+- **"Set DHCP" is now a manual takeover that only an explicit action releases.** Previously a change to the network fingerprint (SSID / gateway MAC / BSSID / primary interface / interface set / tunnel set) automatically resumed automation — exactly the instability that makes a user reach for DHCP in the first place. Automation, health monitoring, persistent workers and the fallback now stay suspended until the user presses "Resume automatic detection", probes the network, or applies a profile. The tray panel shows a persistent banner with a one-click resume button, and the engine view exposes `automation_held` so the panel never has to guess. A committed manual apply releases the takeover; probing releases it on entry (even if the probe ends in a conflict or an unreadable identity). A network-fingerprint change alone never releases it — the set of tunnels is part of that fingerprint, and IP changes make VPN tunnels reconnect, which would otherwise cancel the takeover. (`frontend/popup.html`, `src-tauri/src/engine.rs`, `src-tauri/src/ipc.rs`, `src-tauri/src/main.rs`)
+
+### Added
+
+- **Quick Switch rows now carry a Disable / Enable button.** `set_profile_enabled` flips only that Profile's `enabled` flag, validates the whole config, saves it and wakes the engine; a disabled Profile never matches and the fallback still takes over on zero match. Two new commands and six new i18n keys ship in all five languages, bringing the table to 76 commands and 756 keys. (`frontend/popup.html`, `src-tauri/src/ipc.rs`, `src-tauri/src/i18n/`)
+
 ## [2.1.1] - 2026-11-23
 
 ### Added

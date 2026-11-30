@@ -104,7 +104,7 @@ NetSense 的界面资源（纯静态 HTML/CSS/JS，无构建步骤，由 `tauri.
 ## 与后端的通信
 
 - 调用：`window.__TAURI__.core.invoke(cmd, args)`（依赖 `app.withGlobalTauri = true`）。
-- 文案：`get_strings` 一次性拉取当前语言的全部 key（5 语 × 750 key，见 `src-tauri/src/i18n/`），
+- 文案：`get_strings` 一次性拉取当前语言的全部 key（5 语 × 756 key，见 `src-tauri/src/i18n/`），
   前端用 `t(key, vars)` 查表；语言只在**软件设置窗口**里改（`set_language`），面板与编辑器收到
   `netsense://status` 后比较 `language`，变了才重取词表。
   **模板里不内嵌任何文案对象。**
@@ -219,7 +219,7 @@ NetSense 的界面资源（纯静态 HTML/CSS/JS，无构建步骤，由 `tauri.
 `profile_id`，界面先按归属过滤（Active 的 THEN，或零命中的兜底组 `__fallback__`）再染徽标 ——
 不按归属过滤，两个 Profile 里同名的动作会互相串台。
 
-### 后端命令一览（`src-tauri/src/ipc.rs`，74 条）
+### 后端命令一览（`src-tauri/src/ipc.rs`，76 条）
 
 | 命令 | 入参 | 说明 |
 |------|------|------|
@@ -234,10 +234,12 @@ NetSense 的界面资源（纯静态 HTML/CSS/JS，无构建步骤，由 `tauri.
 | `save_global` | `payload: {fallback, allowed_scripts}` | 保存 Profile 之外的全局项（零命中兜底 + 脚本白名单）。兜底**不是** Profile：它没有条件，不参与匹配与冲突；但网络与 3B 动作（`one_shot` / `persistent`）和 THEN 分支同形，引擎会真跑、真起 worker。**整份替换**这两个字段，所以两侧都必须带齐 —— 白名单的编辑面在软件设置窗口，编辑器保存兜底时必须把读到的 `allowed_scripts` 原样传回去（兜底的动作同理：编辑器带着整份动作清单保存），反之亦然，否则一次保存就清空另一项 |
 | `delete_profile` | `id` | 删除并按 id 找不到时报错 |
 | `apply_profile` | `id` | 请求「立即应用」。**不绕过条件**：引擎重评该 Profile 自己的 Rules/Conditions，禁用中直接拒、冲突中拒绝并回 `netsense://action` |
-| `force_dhcp` | — | 把当前网络（主网卡）切回 DHCP **并让自动化暂停**：引擎停止自动评估、下发与健康监测，直到网络下一次变化（采样照旧，变化即解除；面板/编辑器显示 PAUSED）。异步，结果走 `netsense://action` |
+| `force_dhcp` | — | 把当前网络（主网卡）切回 DHCP **并进入手动接管**：引擎停止自动评估、下发、健康监测与兜底；网络变化**不**解除，只能由「恢复自动探测」/ 探测 / 手动应用这三类显式动作解除（面板顶部常驻提醒 + 恢复按钮）。异步，结果走 `netsense://action` |
 | `get_public_ip` | — | 现探现回当前出口公网 IP 与归属地（架构 Egress / Public IP 层，独立于任何网卡）：走**软件设置里存着的那一个出口**（与更新下载同一套代理判定），返回 JSON 字符串 `{"ip":..,"location":..,"country_code":..,"is_mainland":..}`，取不到回 `null`。归属地可选 —— 四个 geo 端点（ipip.net / ip.sb / ipapi.co / ipwho.is）顺序回退，全被挡时才退到只回 IP 的 ipify。`is_mainland` 供设置页「仅大陆摆出预置镜像」，判据是 ISO 国家码 `CN` 优先、中文前缀兜底。面板那一行只摆 IP（面板窄），设置页两者都摆。端点在 `ipc.rs` 的 `IP_ENDPOINTS` |
 | `probe_public_ip` | `mode`, `url`, `lang?` | 探测一个**还没存下来的**候选出口：`direct` / `system` / `manual` + 地址，判定与 `set_update_proxy` 共用 `netproxy::choice_from_ui` 一句 —— 探测走的必须是保存后将会走的那条路，否则这行数字本身就是错的。`lang` 是界面语言，用来把归属地与界面同语言的服务商排到前面（中文优先 ipip.net，其余优先西方端点）。返回同 `get_public_ip` 的 JSON；出口认不出或探不到时报错（`sett.proxy_rejected` / `sett.ip_unreachable`） |
-| `probe_network` | — | 重新采样并立即评估当前网络：唯一命中就走「立即应用」那条链路（网络 + 3B），多命中只报告名字、零命中只报告，都不动网卡。不受 DHCP 暂停约束，也不解除暂停（同上） |
+| `probe_network` | — | 重新采样并立即评估当前网络：唯一命中就走「立即应用」那条链路（网络 + 3B），多命中只报冲突，零命中走 reconcile（含兜底）。不受手动接管约束，且**解除**接管（用户重新把判定权交还给引擎） |
+| `resume_automation` | — | 面板「恢复自动探测」：解除 DHCP 手动接管并强制立刻评估一轮。本来就没接管时回 `notify.resume_idle`（异步，走 `netsense://action` toast） |
+| `set_profile_enabled` | `id`, `enabled` | 快速切换区的「停用 / 启用」：只改一条 Profile 的 `enabled`，整份校验后落盘并 `Wake` 重新判定。停用的那条不再命中，零命中时兜底照常接管。不走 `save_profile`（面板手里只有视图、没有完整 Profile） |
 | `get_networks` | — | 系统已保存的无线网络列表（第 2 列 SSID 条件值的候选，仍可手输列表外的名字）。交的是**空中那个名字**，与面板「当前网络」那一格同源，判据见上面那段 |
 | `get_printers` | — | 本机打印机清单 `[{name, info, is_default}]`（第 4 列「设为默认打印机」的候选，只能从清单选：`name` 是下发用的队列名，`info` 是给人看的「说明 · 位置」，可能缺失）。枚举不到就是空表：没装打印系统的机器是正常状态 |
 | `get_editor_enumerations` | — | 编辑器开屏一次性枚举：已保存网络 / 在用网卡 / 本机网卡 / 打印机，合成一条 IPC（替代编辑器原本发的 `get_networks` / `get_interfaces` / `get_adapters` / `get_printers` 四条），省四趟往返；四条子进程采样在后端内部并发（`std::thread::scope`），不比前端 `Promise.all` 慢 —— 也就是说**省的是往返，不是子进程**（冷启动在时间上重叠，耗时仍是 `max(各条)` 而非 `sum`）。真正的提速来自另一处：`main.rs` 启动即后台预热这三项枚举（见 `platform::warm_enum_caches`），开屏通常直接命中 120 秒缓存。`list_adapters` 另有一份 2 秒 TTL 缓存（`cached_adapters`），只挡**同一轮内被问两遍**（刷新与开屏撞在一起），刻意做短，挡不住下一次开屏。**不含**已装程序（`get_installed_apps` 仍后台补拉）。返回 `{networks, interfaces, adapters, printers}` 的 JSON 字符串 |

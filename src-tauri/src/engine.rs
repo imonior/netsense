@@ -91,6 +91,9 @@ pub enum Msg {
 pub enum ActionKind {
     SetDhcp,
     Probe,
+    /// 面板「恢复自动探测」：解除 DHCP 手动接管并立刻重跑一轮。
+    /// Panel "Resume automation": release the DHCP takeover and re-evaluate at once.
+    Resume,
 }
 
 /// Profile 在 UI 上的状态。
@@ -357,7 +360,11 @@ pub struct Engine {
     active_id: Option<String>,
     /// 上次成功下发的 Profile 内容指纹（内容没变就别再弹一次授权框）
     applied_fp: Option<String>,
-    /// 「设为 DHCP」后的手动暂停（见 [`Engine::hold_automation`]）。
+    /// 「设为 DHCP」后的手动接管（见 [`Engine::hold_automation`]）。
+    ///
+    /// 只有用户的显式动作（恢复按钮 / 探测 / 应用配置）能解除：网络指纹变化不再自动
+    /// 放行 —— 那正是用户点 DHCP 救急时最常发生的抖动，一放行就把 DHCP 冲掉。
+    /// Manual takeover after "Set DHCP"; only an explicit user action releases it.
     hold: bool,
     /// 上次应用的 fallback 内容指纹。与 `applied_fp` **互相作废**：
     /// 下发过任何 Profile 配置就得清空 fallback 记档 —— 否则「Home 下了静态 IP →
@@ -470,12 +477,12 @@ impl Engine {
                 ("to", &ident_of(&self.snapshot)),
             ]));
         }
-        if changed && self.hold {
-            // 网络真的变了：DHCP 后的手动暂停到此结束，自动化恢复正常节律。
-            // （判定仍走各 Profile 自己的 change_delay —— 变化刚发生，暂不「稳定」。）
-            self.hold = false;
-            log::info(&i18n::t("engine.hold_released"));
-        }
+        // 网络变化**不**解除手动接管：用户点 DHCP 救急时网络往往正在抖，
+        // 若一有指纹变化就放行，Profile 会立刻把刚设好的 DHCP 冲掉 —— 与「救急」初衷相反。
+        // 解除只走显式动作：恢复按钮 / 探测 / 手动应用。
+        // A fingerprint change must NOT release the takeover: the network is usually
+        // unstable at the moment the user reaches for DHCP, and resuming there would
+        // let a Profile immediately overwrite the just-applied DHCP. Explicit only.
     }
 
     /// 零命中这一判定能不能落成处置（撤销 Active、跑兜底）。
@@ -503,8 +510,23 @@ impl Engine {
     ///
     /// 暂停只拦「引擎自己发起」的轮询与下发（含本进程改网络触发的强制重采）；
     /// 用户的显式动作 —— 面板的「立即应用」与「探测」—— 不受它约束。
+    /// 用户点「设为 DHCP」：接管网卡，暂停一切自动下发。
+    /// "Set DHCP" clicked: take over the NIC and suspend all automatic applies.
     pub fn hold_automation(&mut self) {
         self.hold = true;
+    }
+
+    /// 显式解除手动接管。只由用户的三类动作调用：恢复按钮 / 探测 / 手动应用。
+    ///
+    /// 解除后评估节律交还给各 Profile 自己的 timing（`change_delay` 仍生效）。
+    /// Release the takeover explicitly. Only user actions call this:
+    /// resume button / probe / manual apply.
+    pub fn release_hold(&mut self) -> bool {
+        if !self.hold {
+            return false;
+        }
+        self.hold = false;
+        true
     }
 
     pub fn automation_held(&self) -> bool {
@@ -679,6 +701,7 @@ impl Engine {
             state: self.decision.clone(),
             active,
             fallback_active: self.fallback_fp.is_some(),
+            automation_held: self.hold,
             conflict,
             snapshot: self.snapshot.clone(),
             profiles,
@@ -1153,6 +1176,10 @@ pub struct EngineView {
     /// 而不是一次性的 `decision` —— 后者每轮评估都会被 [`decide`] 重置成 `NoActiveProfile`，
     /// 撑不到下一轮广播，所以不能直接用它判断「兜底是否在生效」。
     pub fallback_active: bool,
+    /// DHCP 手动接管是否仍在生效。前端据此显示常驻提醒与「恢复自动探测」按钮。
+    /// True while the DHCP manual takeover is active; the panel shows a persistent
+    /// banner and a "Resume automation" button.
+    pub automation_held: bool,
     pub conflict: Vec<String>,
     pub snapshot: NetworkSnapshot,
     pub profiles: Vec<ProfileView>,
@@ -2510,6 +2537,11 @@ fn manual_apply(state: &Arc<AppState>, id: &str, allowed: &Arc<AllowedScripts>) 
         log::debug(&i18n::t("engine.plan_superseded"));
         return;
     }
+    // 手动应用是显式动作：一旦提交成功，DHCP 手动接管到此结束。
+    // A committed manual apply is an explicit action that ends the DHCP takeover.
+    if eng.release_hold() {
+        log::info(&i18n::t("engine.hold_released"));
+    }
     let Manual {
         profile,
         matched,
@@ -2632,7 +2664,30 @@ fn run_action(state: &Arc<AppState>, kind: ActionKind) {
     match kind {
         ActionKind::SetDhcp => set_dhcp(state),
         ActionKind::Probe => probe(state),
+        ActionKind::Resume => resume(state),
     }
+}
+
+/// 「恢复自动探测」：解除手动接管并强制立刻评估一轮。
+///
+/// 之所以要强制轮：暂停期间各 Profile 的节律没有推进，单靠 `due()` 可能要等到下个
+/// 轮询点才恢复 —— 用户点了「恢复」就该马上看到结果。
+fn resume(state: &Arc<AppState>) {
+    let released = {
+        let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let was = eng.release_hold();
+        if was {
+            eng.request_resample();
+        }
+        was
+    };
+    let msg = if released {
+        log::info(&i18n::t("engine.hold_released"));
+        i18n::t("notify.resume_done")
+    } else {
+        i18n::t("notify.resume_idle")
+    };
+    crate::state::emit_action(state, "resume", released, msg);
 }
 
 /// 「将当前网络设置成 DHCP」：作用于**主网卡**，而不是写死无线网卡。
@@ -2692,13 +2747,25 @@ fn set_dhcp(state: &Arc<AppState>) {
 /// 「探测当前网络」：重新采样 → 立即评估 → 按判定执行。
 ///
 /// 它回答的是「现在这台网络该不该跑自动化、该跑哪条」：恰中一条就按那一条的
-/// THEN 执行（网络 + 3B，与面板上的「立即应用」同一条链路），多命中只报告不挑人，
-/// 零命中只报告不动网卡 —— 兜底属于引擎的自动行为，等它自己按节律走。
+/// THEN 执行（网络 + 3B，与面板上的「立即应用」同一条链路），多命中只报冲突不挑人，
+/// 零命中（且身份读全）则走 reconcile，连兜底一起落地 —— 点探测就是要它落到正确配置。
+/// 身份没读全时只报「未比对」，绝不动网卡。
+/// It answers "should automation run here, and which profile": one match applies that
+/// THEN branch, a conflict only reports, and a clean zero-match runs reconcile (including
+/// the fallback). An unreadable identity changes nothing.
 ///
-/// 它是用户的显式动作，不受 DHCP 暂停约束（暂停只拦引擎自己发起的轮询与下发），
-/// 也不会解除暂停。
+/// 它是用户的显式动作，不受 DHCP 暂停约束（暂停只拦引擎自己发起的轮询与下发）。
+/// 点探测即解除手动接管 —— 用户重新把判定权交还给引擎。
+/// Probing is an explicit action and releases the DHCP takeover: the user is handing
+/// decision-making back to the engine.
 fn probe(state: &Arc<AppState>) {
     log::info(&i18n::t("notify.probe_running"));
+    {
+        let mut eng = state.engine.lock().unwrap_or_else(|e| e.into_inner());
+        if eng.release_hold() {
+            log::info(&i18n::t("engine.hold_released"));
+        }
+    }
     let now = Instant::now();
     // 采样在锁外，理由同 set_dhcp。
     let snap = NetworkSnapshot::sample(&state.plat);
@@ -3084,11 +3151,12 @@ mod tests {
         assert_eq!(eng.view(&cfg).profiles[0].error, None);
     }
 
-    /// 「设为 DHCP」后的暂停：轮询停摆，直到网络真的变了才恢复。
+    /// 「设为 DHCP」后的手动接管：轮询停摆，网络变化也**不**自行恢复，
+    /// 只有显式 `release_hold()`（恢复按钮 / 探测 / 手动应用）才交还节律。
     /// 判据落在 `due()` 上（`pass` 的提前收工与 `evaluate` 的节律推进都经由它），
     /// 所以这里只钉 due 的空与非空。
     #[test]
-    fn dhcp_hold_stops_the_schedule_until_the_network_changes() {
+    fn dhcp_hold_stops_the_schedule_until_an_explicit_release() {
         let mut eng = Engine::new();
         let mut office = profile("office");
         office.detection.mode = crate::config::DetectionMode::PollingOnly;
@@ -3112,19 +3180,25 @@ mod tests {
             "暂停期间轮询必须停摆，这就是「自动化暂时失效」"
         );
 
-        // 网络变化 → 解除；节律交还给 Profile 自己的 timing。
-        // 解除的同一瞬间不许评估：变化刚发生，正处在 change_delay 的稳定窗口里，
-        // 而这一窗口对轮询同样生效（见 `Scheduler::is_due`）—— 暂停结束后多等 5 s
-        // 再判，换来的是「判的时候网络已经停了」。
+        // 网络变化**不**解除：DHCP 救急时网络往往正在抖，一有指纹变化就放行
+        // 会让 Profile 立刻把刚设好的 DHCP 冲掉。
         eng.note_sampled(snap(Some("B"), None), later);
-        assert!(!eng.automation_held(), "观察到变化就要解除暂停");
+        assert!(eng.automation_held(), "网络变化不得自行解除手动接管");
+        assert!(eng.due(&cfg, later).is_empty());
         assert!(
-            eng.due(&cfg, later).is_empty(),
-            "变化还没稳定，恢复自动化不等于立刻判定"
+            eng.due(&cfg, later + std::time::Duration::from_secs(3600))
+                .is_empty(),
+            "只要没人显式恢复，再久也不评估"
         );
+
+        // 显式解除后节律交还给 Profile 自己的 timing。
+        assert!(eng.release_hold(), "第一次解除返回 true");
+        assert!(!eng.release_hold(), "重复解除返回 false（notify.resume_idle 据此分叉）");
+        assert!(!eng.automation_held());
         assert_eq!(
             eng.due(&cfg, later + std::time::Duration::from_secs(5)),
-            vec!["office".to_string()]
+            vec!["office".to_string()],
+            "change_delay 满足后按自己的轮询节律评估"
         );
     }
 
@@ -3221,6 +3295,12 @@ mod tests {
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["profiles"][0]["status"], "suspended", "前端按这个字符串分叉");
         assert_eq!(v["state"]["state"], "active", "暂停不改判定，只让引擎住手");
+        assert_eq!(
+            v["automation_held"], true,
+            "面板的常驻提醒靠这个字段，不能让它去猜有没有生效配置"
+        );
+        assert!(eng.release_hold());
+        assert_eq!(serde_json::to_value(eng.view(&cfg)).unwrap()["automation_held"], false);
     }
 
     /// 条件层与执行层各说各话：一个 Profile 的失败不传染给别的 Profile。

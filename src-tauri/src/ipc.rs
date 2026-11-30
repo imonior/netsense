@@ -140,6 +140,42 @@ pub fn probe_network(state: State<'_, std::sync::Arc<AppState>>) -> Result<(), S
     Ok(())
 }
 
+/// 面板「恢复自动探测」：解除 DHCP 手动接管，立刻重新评估。
+/// Resume automation: release the DHCP takeover and re-evaluate right away.
+#[tauri::command(async)]
+pub fn resume_automation(state: State<'_, std::sync::Arc<AppState>>) -> Result<(), String> {
+    state::post(&state, Msg::Action { kind: ActionKind::Resume });
+    Ok(())
+}
+
+/// 快速切换区「停用 / 启用」某条 Profile：只改 `enabled` 一个字段。
+///
+/// 不走 `save_profile`：面板手里的只是 `status_payload` 的视图，没有完整 Profile，
+/// 整体覆盖会把编辑器草稿和别的字段冲掉。这里在配置副本上改单字段、整份校验后落盘，
+/// 再 `Wake` 让引擎按新集合重新判定 —— 停用的那条不再命中，零命中时兜底照常接管。
+/// Toggle a Profile's `enabled` flag without passing the whole Profile through IPC.
+#[tauri::command(async)]
+pub fn set_profile_enabled(
+    state: State<'_, std::sync::Arc<AppState>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        let slot = next
+            .profile_by_id_mut(&id)
+            .ok_or_else(|| i18n::tf("engine.unknown_profile", &[("name", &id)]))?;
+        slot.enabled = enabled;
+        next.validate()?;
+        next.save(&state.config_path)?;
+        *cfg = next;
+        state.config_replaced();
+    }
+    state::post(&state, Msg::Wake);
+    Ok(())
+}
+
 /// 前端读取完整配置（含 profile 全量字段），供编辑器加载与回填。
 #[tauri::command]
 pub fn get_config(state: State<'_, std::sync::Arc<AppState>>) -> String {

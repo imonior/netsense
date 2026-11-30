@@ -335,6 +335,8 @@ fn main() {
             ipc::apply_profile,
             ipc::force_dhcp,
             ipc::probe_network,
+            ipc::resume_automation,
+            ipc::set_profile_enabled,
             ipc::get_public_ip,
             ipc::get_networks,
             ipc::get_printers,

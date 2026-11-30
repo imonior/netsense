@@ -180,6 +180,29 @@
       border: 1px solid var(--line); border-radius: var(--t-r-sm);
       background: var(--bg); color: var(--fg);
     }
+    /* DHCP 手动接管期间的常驻提醒：放在面板最上方，说明「自动探测已禁用」并给一键恢复。
+       文案整段可换行，按钮始终靠右且不压缩 —— 救急状态下这条比下面的网络卡更该先被看到。 */
+    .hold-bar {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      margin: 8px 12px 0; padding: 7px 10px;
+      background: var(--t-tint-warn); border: 1px solid var(--warn); border-radius: var(--t-r-sm);
+      font-size: 11px; color: var(--t-tint-warn-fg); line-height: 1.4;
+    }
+    .hold-bar[hidden] { display: none; }
+    .hold-bar .hb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); flex: none; }
+    .hold-bar .hb-text { flex: 1 1 160px; min-width: 0; }
+    .hold-bar .hb-btn {
+      flex: none; margin-left: auto; padding: 4px 10px; font-size: 11px; cursor: pointer;
+      border: 1px solid var(--warn); border-radius: var(--t-r-sm);
+      background: var(--warn); color: var(--t-on-accent);
+    }
+    /* 快速切换行的「停用 / 启用」：整行是 Apply 的点击区，这颗按钮自成一体、不随行高伸缩。 */
+    .sw .sw-act {
+      flex: none; padding: 2px 7px; font-size: 10px; cursor: pointer;
+      border: 1px solid var(--line); border-radius: var(--t-r-sm);
+      background: var(--bg-card); color: var(--muted);
+    }
+    .sw .sw-act:hover { color: var(--accent); border-color: var(--accent); }
   </style>
 </head>
 <body>
@@ -199,6 +222,14 @@
     <b id="update-bar-ver"></b>
     <button class="ub-btn" id="ub-update" data-i18n="popup.update_now">Update Now</button>
     <button class="ub-rel" id="ub-rel" data-i18n="popup.release_page">Release Page</button>
+  </div>
+
+  <!-- 手动 DHCP 接管期间的常驻提醒。停用时自动探测/兜底全部不跑，用户必须有一个
+       一眼可见的出口恢复 —— 不能只靠网络变化（那正是救急时最常发生的抖动）。 -->
+  <div class="hold-bar" id="hold-bar" hidden>
+    <span class="hb-dot"></span>
+    <span class="hb-text" id="hold-text" data-i18n="popup.hold_banner">Manual DHCP selected - automatic detection is disabled. Profiles and fallback will not apply until you resume it.</span>
+    <button class="hb-btn" id="btn-resume" data-i18n="popup.resume">Resume automatic detection</button>
   </div>
 
   <div class="section"><span id="sec-info" data-i18n="popup.section_info">Current network</span><span class="dot" id="dot"></span></div>
@@ -397,8 +428,11 @@
       const st = data.status || {};
       const connected = !!st.connected;
       document.getElementById("dot").className = "dot" + (connected ? " on" : "");
-
       const eng = engOf(data);
+      // DHCP 手动接管：常驻提醒 + 恢复按钮。用引擎视图里的显式标志，
+      // 不让前端拿「有没有生效配置」猜（暂停期间可能仍有旧的 active 判定残留）。
+      document.getElementById("hold-bar").hidden = !eng.automation_held;
+
       const dec = eng.state || {};
       const pv = document.getElementById("v-profile");
       pv.classList.remove("warn", "bad", "good");
@@ -407,7 +441,7 @@
         // 「设为 DHCP」后的暂停：判定暂时还指着它，但引擎已经住手了 —— 说成
         // 「已暂停」并给 warn 色，别让它看起来仍然生效。
         if (a && a.status === "suspended") {
-          pv.textContent = t("status.suspended", "Automation paused until the network changes");
+          pv.textContent = t("status.suspended", "Automatic detection is disabled (manual DHCP)");
           pv.classList.add("warn");
         } else {
           // 正常生效：配置名用成功色（绿色），有错误才落回红。
@@ -477,16 +511,29 @@
         // 「当前」跟着**生效**走（生效状态只有引擎说得算）：suspended 不算 —— 那时
         // 网卡在 DHCP 手上，这一行要留着 Apply 让用户能手动叫回来。
         const on = s === "active";
+        // 停用的配置不参与匹配、也不能手动应用；给一个就地启用的出口，
+        // 免得用户得专门开编辑器才能把误停的那条叫回来。
+        const toggle = t(p.enabled === false ? "popup.enable" : "popup.disable", p.enabled === false ? "Enable" : "Disable");
         return `<div class="sw${on ? " current" : ""}${p.enabled ? "" : " disabled"}" data-id="${esc(p.id)}" data-name="${esc(p.name || p.id)}">
                   <span>${esc(p.name || p.id)}</span>
                   <span style="display:flex;gap:6px;align-items:center;">
                     <span class="st ${esc(s)}">${esc(statusText(s))}</span>
-                    <span class="go">${on ? "" : esc(t("popup.apply", "Apply"))}</span>
+                    <button class="sw-act" data-toggle="${esc(p.id)}" data-enabled="${p.enabled === false ? "1" : "0"}">${esc(toggle)}</button>
+                    <span class="go">${on || p.enabled === false ? "" : esc(t("popup.apply", "Apply"))}</span>
                   </span>
                 </div>`;
       }).join("");
       list.querySelectorAll(".sw").forEach(el => {
-        el.onclick = () => apply(el.dataset.id, el.dataset.name);
+        el.onclick = () => {
+          if (el.dataset.id !== undefined) apply(el.dataset.id, el.dataset.name);
+        };
+      });
+      // 停用/启用按钮要拦住冒泡，否则整行的 Apply 会跟着一起触发。
+      list.querySelectorAll(".sw-act").forEach(btn => {
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          toggleProfile(btn.dataset.toggle, btn.dataset.enabled === "1");
+        };
       });
     }
 
@@ -825,6 +872,29 @@
       }
     }
 
+    /// 快速切换行的「停用 / 启用」：写盘后引擎 Wake 会重新判定（停用的那条不再
+    /// 命中，零命中时兜底照常接管）。按钮文案与状态由下一轮 refresh 统一刷新。
+    async function toggleProfile(id, enable) {
+      if (!id) return;
+      try {
+        await invoke("set_profile_enabled", { id, enabled: enable });
+        await refresh();
+      } catch (e) {
+        toast(String(e));
+      }
+    }
+
+    /// 恢复自动探测：解除 DHCP 手动接管。结果由 `netsense://action` toast 出来，
+    /// 面板随 status 广播（引擎重新评估后会发）刷新，这里也主动刷一次保证提醒立刻消失。
+    async function resumeAutomation() {
+      try {
+        await invoke("resume_automation");
+        await refresh();
+      } catch (e) {
+        toast(String(e));
+      }
+    }
+
     // 面板上的「自动化配置」直达编辑器（配置 Profile / 条件 / 动作的那个窗口），
     // 「设置」指向**软件设置**（语言、开机启动、日志）。两份配置各有自己的入口。
     document.getElementById("btn-editor").onclick = () => invoke("open_editor").catch(() => {});
@@ -844,6 +914,7 @@
       try { await invoke("probe_network"); toast(t("notify.probe_running", "Probing current network…")); }
       catch (e) { toast(String(e)); }
     };
+    document.getElementById("btn-resume").onclick = resumeAutomation;
     document.getElementById("btn-update").onclick = () => checkForUpdate();
     document.getElementById("ub-update").onclick = () => { if (updateInfo) renderUpdate(updateInfo); };
     document.getElementById("ub-rel").onclick = () => {
