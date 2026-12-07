@@ -4,6 +4,12 @@ NetSense 的所有重要变更记录于此。格式基于
 [Keep a Changelog](https://keepachangelog.com/)，本项目遵循
 [语义化版本](https://semver.org/)。
 
+## [2.1.3] - 2026-12-07
+
+### Changed
+
+- **手动应用现在会钉住所应用的配置，直到显式解除。** 托盘/编辑器的 `apply_profile` 过去把判定权立刻交回自动评估：不命中的 Profile 下发 ELSE 分支后，兜底（或下一轮评估）随即覆盖，点一下看起来根本不持久。现在提交成功的手动应用与「设为 DHCP」一样进入手动接管：自动评估、兜底、健康监测与常驻动作全部停摆，托盘横幅写明钉住的是哪条配置的哪一支。失败或回滚的应用绝不钉住。`resume_automation` 与 `probe_network` 解除钉住；探测复用同一条应用链路但刻意不钉住；点「设为 DHCP」则用 DHCP 接管取代钉住。网络指纹变化仍然不会解除任何接管。（`frontend/popup.html`、`src-tauri/src/engine.rs`）
+
 ## [2.1.2] - 2026-11-30
 
 ### Changed

@@ -179,6 +179,27 @@ struct Blocked {
     fingerprint: String,
 }
 
+/// Manual takeover: automatic evaluation, fallback, health monitoring and
+/// persistent workers all stay suspended until an explicit user action changes it.
+///
+/// 手动接管态：引擎的自动评估、兜底、健康监测与常驻 worker 全部停摆，
+/// 只有用户的显式动作（恢复按钮 / 探测 / 再次手动应用）才能改变它。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Takeover {
+    /// "Set DHCP": the NIC was handed back to DHCP.
+    /// 「设为 DHCP」：网卡交回自动获取。
+    Dhcp,
+    /// A manual apply is pinned to the branch chosen at click time until released.
+    /// 手动应用某条 Profile 后钉住：按用户点下那一刻的判定分支生效，
+    /// 直到显式解除才重新自动评估。
+    Pinned {
+        id: String,
+        name: String,
+        branch: String,
+    },
+}
+
 /// 执行一支分支的开关。
 #[derive(Debug, Clone, Copy)]
 pub struct RunOpts {
@@ -360,12 +381,13 @@ pub struct Engine {
     active_id: Option<String>,
     /// 上次成功下发的 Profile 内容指纹（内容没变就别再弹一次授权框）
     applied_fp: Option<String>,
-    /// 「设为 DHCP」后的手动接管（见 [`Engine::hold_automation`]）。
+    /// 手动接管态（「设为 DHCP」或手动应用后钉住某条 Profile）。
     ///
-    /// 只有用户的显式动作（恢复按钮 / 探测 / 应用配置）能解除：网络指纹变化不再自动
-    /// 放行 —— 那正是用户点 DHCP 救急时最常发生的抖动，一放行就把 DHCP 冲掉。
-    /// Manual takeover after "Set DHCP"; only an explicit user action releases it.
-    hold: bool,
+    /// 只有用户的显式动作（恢复按钮 / 探测 / 再次应用配置）能改变它：网络指纹变化
+    /// 不再自动放行 —— 那正是用户点 DHCP 救急、或手动钉住配置时最常发生的抖动。
+    /// Manual takeover ("Set DHCP" or a pinned manual apply). Only an explicit
+    /// user action changes it; network fingerprint changes never release it.
+    takeover: Option<Takeover>,
     /// 上次应用的 fallback 内容指纹。与 `applied_fp` **互相作废**：
     /// 下发过任何 Profile 配置就得清空 fallback 记档 —— 否则「Home 下了静态 IP →
     /// 到了零命中的咖啡馆」会因为 fallback 内容与启动时那次相同而被跳过，
@@ -414,7 +436,7 @@ impl Default for Engine {
             decision_inputs: DecisionInputs::default(),
             active_id: None,
             applied_fp: None,
-            hold: false,
+            takeover: None,
             fallback_fp: None,
             blocked: None,
             fallback_blocked: None,
@@ -501,19 +523,32 @@ impl Engine {
             || self.undecidable_rounds >= UNIDENTIFIED_CONFIRMS
     }
 
-    /// 进入「设为 DHCP」后的手动暂停：引擎不再自动评估与下发，直到下一次网络变化。
+    /// 进入「设为 DHCP」后的手动接管：引擎不再自动评估与下发，直到显式解除。
     ///
     /// 为什么要有它：DHCP 与某个 Profile 的静态 IP 正是互相抵消的两件事 —— 没有暂停时，
     /// 「设为 DHCP」成功后的重采样轮会立刻重新命中该 Profile 并把静态 IP 又下回去，
-    /// 用户的每一次点击都是白点。暂停期间照常采样（见 `note_sampled`），所以网络一变，
-    /// 这里就解除。
+    /// 用户的每一次点击都是白点。暂停期间照常采样（见 `note_sampled`），但网络变化
+    /// **不**解除接管：救急时网络往往正在抖，一放行就把 DHCP 冲掉。
     ///
     /// 暂停只拦「引擎自己发起」的轮询与下发（含本进程改网络触发的强制重采）；
     /// 用户的显式动作 —— 面板的「立即应用」与「探测」—— 不受它约束。
     /// 用户点「设为 DHCP」：接管网卡，暂停一切自动下发。
     /// "Set DHCP" clicked: take over the NIC and suspend all automatic applies.
     pub fn hold_automation(&mut self) {
-        self.hold = true;
+        self.takeover = Some(Takeover::Dhcp);
+    }
+
+    /// Pin a committed manual apply to the branch that was actually applied,
+    /// without faking an Active decision for a non-matching profile.
+    ///
+    /// 手动应用成功后钉住：记住用户点下那一刻真正下发的分支，自动评估停摆。
+    /// 不伪造 Active 判定 —— 不命中时下的是 ELSE，条件本身仍是不命中。
+    pub fn pin_applied(&mut self, profile: &Profile, which: Which) {
+        self.takeover = Some(Takeover::Pinned {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            branch: which.name().to_string(),
+        });
     }
 
     /// 显式解除手动接管。只由用户的三类动作调用：恢复按钮 / 探测 / 手动应用。
@@ -522,15 +557,15 @@ impl Engine {
     /// Release the takeover explicitly. Only user actions call this:
     /// resume button / probe / manual apply.
     pub fn release_hold(&mut self) -> bool {
-        if !self.hold {
+        if self.takeover.is_none() {
             return false;
         }
-        self.hold = false;
+        self.takeover = None;
         true
     }
 
     pub fn automation_held(&self) -> bool {
-        self.hold
+        self.takeover.is_some()
     }
 
     /// 记一笔「本机网络刚被改过」：下一轮无条件重采样并重算判定。
@@ -553,7 +588,7 @@ impl Engine {
     /// 暂停期间恒为空：这样 `evaluate` 也不会推进任何 Profile 的节律（`after_evaluation`
     /// 只认真正到期的那些），解除后各条 Profile 按自己的 timing 自然到期。
     pub fn due(&self, cfg: &Config, now: Instant) -> Vec<String> {
-        if self.hold {
+        if self.automation_held() {
             return Vec::new();
         }
         self.scheduler.due(&cfg.profiles, now, !self.first_pass_done)
@@ -651,7 +686,7 @@ impl Engine {
             _ => {
                 if self.active_id.as_deref() == Some(ev.id.as_str()) {
                     DisplayStatus::Active
-                } else if self.hold && ev.matched {
+                } else if self.automation_held() && ev.matched {
                     // 暂停期间不会去动网卡 —— 这里不能沿用「命中却没生效 = 3A 失败」的红叉
                     DisplayStatus::Suspended
                 } else if ev.matched {
@@ -701,7 +736,8 @@ impl Engine {
             state: self.decision.clone(),
             active,
             fallback_active: self.fallback_fp.is_some(),
-            automation_held: self.hold,
+            automation_held: self.automation_held(),
+            takeover: self.takeover.clone(),
             conflict,
             snapshot: self.snapshot.clone(),
             profiles,
@@ -1176,10 +1212,12 @@ pub struct EngineView {
     /// 而不是一次性的 `decision` —— 后者每轮评估都会被 [`decide`] 重置成 `NoActiveProfile`，
     /// 撑不到下一轮广播，所以不能直接用它判断「兜底是否在生效」。
     pub fallback_active: bool,
-    /// DHCP 手动接管是否仍在生效。前端据此显示常驻提醒与「恢复自动探测」按钮。
-    /// True while the DHCP manual takeover is active; the panel shows a persistent
-    /// banner and a "Resume automation" button.
+    /// True while a manual takeover (DHCP or pinned apply) is active.
+    /// 手动接管是否仍在生效（DHCP 或钉住的手动应用）。前端据此显示常驻提醒与恢复按钮。
     pub automation_held: bool,
+    /// Which manual takeover is active, so the panel can pick the banner wording.
+    /// 接管的具体来源与钉住的目标：前端据此切换横幅文案（DHCP / Pinned）。
+    pub takeover: Option<Takeover>,
     pub conflict: Vec<String>,
     pub snapshot: NetworkSnapshot,
     pub profiles: Vec<ProfileView>,
@@ -1670,9 +1708,20 @@ fn pass(state: &Arc<AppState>, manual: Option<String>) {
         (allowed, auto)
     };
     if let Some(id) = &manual {
-        manual_apply(state, id, &allowed);
+        // Tray/editor Apply pins; Probe reuses the same chain but hands control back.
+        // 面板 / 编辑器的「立即应用」是钉住动作；探测走的是同一条链路但只交还判定权，
+        // 不钉住（探测后仍由引擎自动评估）。
+        manual_apply(state, id, &allowed, true);
     }
-    if auto {
+    // A just-pinned apply must not be reconciled in the same tick: re-check hold.
+    // 手动应用成功后会进入钉住态：这一轮就不能再跑 reconcile，否则兜底会当场
+    // 覆盖刚钉下的配置。`auto` 是应用前算的，必须在应用后重新看接管态。
+    let held_after = state
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .automation_held();
+    if auto && !held_after {
         reconcile(state, &allowed);
     }
     publish_view(state);
@@ -2453,14 +2502,27 @@ fn fallback_holder(fb: &FallbackConfig) -> Profile {
     }
 }
 
-/// 「立即应用」：**仍然要经过该 Profile 自己的条件判定**（方案第 38/39/40 条）。
+/// Whether a manual apply may enter the pinned takeover.
+/// A rolled-back 3A failure never pins: nothing actually took effect.
 ///
+/// 手动应用能否进入钉住态：3A 失败已回滚，绝不钉住没生效的配置。
+fn may_pin(pin: bool, three_a: &Option<Stage3A>) -> bool {
+    pin && !matches!(three_a, Some(Stage3A::Failed { .. }))
+}
+
+/// "Apply now" still goes through that Profile's own conditions (plan 38/39/40).
+/// It is no back door: a match runs THEN, a miss runs ELSE, and multiple matches
+/// are refused instead of silently picking one.
+///
+/// 「立即应用」：**仍然要经过该 Profile 自己的条件判定**（方案第 38/39/40 条）。
 /// 它不是后门：命中就跑 THEN、不命中就跑 ELSE；若此刻有多个 Profile 命中则直接拒绝
 /// 并列出冲突名单 —— 否则用户可以绕过「多命中不自动选择」这条核心约束。
 ///
+/// Like [`reconcile`], this is a three-phase commit (audit B2): decide + sample
+/// under the lock, run 3A without it, then re-lock to record the result.
 /// 与 [`reconcile`] 同样是三段式（审计 B2）：锁内判定 + 快照网络 → **放锁**跑 3A →
 /// 重新持锁记档。「立即应用」尤其不该持锁下发：这一问一答本来就在等结果。
-fn manual_apply(state: &Arc<AppState>, id: &str, allowed: &Arc<AllowedScripts>) {
+fn manual_apply(state: &Arc<AppState>, id: &str, allowed: &Arc<AllowedScripts>, pin: bool) {
     struct Manual {
         profile: Profile,
         net: Option<NetworkConfig>,
@@ -2537,10 +2599,14 @@ fn manual_apply(state: &Arc<AppState>, id: &str, allowed: &Arc<AllowedScripts>) 
         log::debug(&i18n::t("engine.plan_superseded"));
         return;
     }
-    // 手动应用是显式动作：一旦提交成功，DHCP 手动接管到此结束。
-    // A committed manual apply is an explicit action that ends the DHCP takeover.
-    if eng.release_hold() {
+    // A committed manual apply ends the DHCP takeover, then pins itself when asked.
+    // 手动应用是显式动作：提交成功后 DHCP 接管结束；pin=true 时随即钉住这次应用。
+    if matches!(eng.takeover, Some(Takeover::Dhcp)) {
+        eng.release_hold();
         log::info(&i18n::t("engine.hold_released"));
+    } else if !pin {
+        // 探测是「交还判定权」：即使从钉住态进来也不保留接管。
+        eng.release_hold();
     }
     let Manual {
         profile,
@@ -2634,6 +2700,27 @@ fn manual_apply(state: &Arc<AppState>, id: &str, allowed: &Arc<AllowedScripts>) 
                 };
             }
         }
+    }
+    // A rolled-back 3A failure must never be pinned; only a committed apply is.
+    // 3A 失败 = 已回滚，不能把没生效的配置钉住；只有提交成功才进入手动接管。
+    if may_pin(pin, &three_a) {
+        eng.stop_monitor();
+        eng.stop_workers();
+        eng.fallback_fp = None;
+        eng.pin_applied(&profile, which);
+        log::info(&i18n::tf(
+            "engine.pinned",
+            &[("name", &profile.name), ("branch", which.name())],
+        ));
+        crate::state::emit_action(
+            state,
+            "pin",
+            true,
+            i18n::tf(
+                "notify.pin_done",
+                &[("name", &profile.name), ("branch", which.name())],
+            ),
+        );
     }
     // 3A 失败时 branch_3b 自己会整段跳过（硬屏障）。
     eng.branch_3b(state, &profile, which, RunOpts::MANUAL, allowed, three_a);
@@ -2795,7 +2882,7 @@ fn probe(state: &Arc<AppState>) {
         (allowed, decision, conflict_names)
     };
     match decision {
-        Decision::Active { id } => manual_apply(state, &id, &allowed),
+        Decision::Active { id } => manual_apply(state, &id, &allowed, false),
         Decision::Conflict { .. } => {
             let msg = i18n::tf("notify.probe_conflict", &[("names", &conflict_names.join(", "))]);
             log::warn(&msg);
@@ -3200,6 +3287,94 @@ mod tests {
             vec!["office".to_string()],
             "change_delay 满足后按自己的轮询节律评估"
         );
+    }
+
+    #[test]
+    fn a_pinned_manual_apply_stops_evaluation_until_an_explicit_release() {
+        let mut eng = Engine::new();
+        let mut office = profile("office");
+        office.detection.mode = crate::config::DetectionMode::PollingOnly;
+        office.detection.poll_interval_secs = 30;
+        let cfg = Config {
+            profiles: vec![office.clone()],
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        eng.note_sampled(snap(Some("A"), None), t0);
+        eng.evaluate(&cfg, t0);
+
+        eng.pin_applied(&office, Which::Then);
+        assert!(eng.automation_held());
+        match eng.view(&cfg).takeover.as_ref().unwrap() {
+            Takeover::Pinned { id, name, branch } => {
+                assert_eq!(id, "office");
+                assert_eq!(name, &office.name);
+                assert_eq!(branch, "THEN");
+            }
+            other => panic!("expected a pinned takeover, got {:?}", other),
+        }
+
+        let later = t0 + std::time::Duration::from_secs(3600);
+        assert!(eng.due(&cfg, later).is_empty(), "钉住期间不评估");
+        eng.note_sampled(snap(Some("B"), None), later);
+        assert!(eng.automation_held(), "网络变化不得解除钉住");
+        assert!(eng.due(&cfg, later).is_empty());
+
+        assert!(eng.release_hold());
+        assert!(!eng.automation_held());
+        assert!(eng.view(&cfg).takeover.is_none());
+        assert_eq!(
+            eng.due(&cfg, later + std::time::Duration::from_secs(5)),
+            vec!["office".to_string()],
+            "解除后按 Profile 自己的节律恢复"
+        );
+    }
+
+    #[test]
+    fn the_two_manual_takeovers_replace_each_other() {
+        let mut eng = Engine::new();
+        let home = profile("home");
+        eng.hold_automation();
+        assert!(matches!(eng.takeover, Some(Takeover::Dhcp)));
+        eng.pin_applied(&home, Which::Else);
+        assert!(matches!(
+            eng.takeover,
+            Some(Takeover::Pinned { ref branch, .. }) if branch == "ELSE"
+        ));
+        eng.hold_automation();
+        assert!(matches!(eng.takeover, Some(Takeover::Dhcp)));
+    }
+
+    #[test]
+    fn the_takeover_view_uses_the_kinds_the_panel_expects() {
+        let dhcp = serde_json::to_value(Takeover::Dhcp).unwrap();
+        assert_eq!(dhcp["kind"], "dhcp");
+
+        let mut eng = Engine::new();
+        let mut home = profile("home");
+        home.name = "Office".to_string();
+        eng.pin_applied(&home, Which::Else);
+        let pinned = serde_json::to_value(
+            eng.view(&Config::default())
+                .takeover
+                .expect("钉住态必须送进视图"),
+        )
+        .unwrap();
+        assert_eq!(pinned["kind"], "pinned");
+        assert_eq!(pinned["name"], "Office");
+        assert_eq!(pinned["branch"], "ELSE");
+    }
+
+    #[test]
+    fn a_rolled_back_manual_apply_is_never_pinned() {
+        let failed = Stage3A::Failed {
+            reason: "boom".to_string(),
+            change: Default::default(),
+            rolled_back: None,
+        };
+        assert!(may_pin(true, &None));
+        assert!(!may_pin(false, &None), "探测复用应用链路但不钉住");
+        assert!(!may_pin(true, &Some(failed)), "3A 失败已回滚，不能钉住");
     }
 
     /// 一份「一个 Profile 都没命中」的判定，得先由快照给出**配置里那些条件所要的**

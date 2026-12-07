@@ -754,5 +754,8 @@
   "popup.hold_banner": "Manual DHCP selected - automatic detection is disabled. Profiles and fallback will not apply until you resume it.",
   "popup.resume": "Resume automatic detection",
   "popup.disable": "Disable",
-  "popup.enable": "Enable"
+  "popup.enable": "Enable",
+  "engine.pinned": "Pinned {name} ({branch}); automatic evaluation is suspended until resumed.",
+  "notify.pin_done": "Pinned {name} ({branch}). Automatic evaluation stays paused until you resume it.",
+  "popup.hold_pinned_banner": "Manual apply: {name} ({branch}) is pinned. Automatic evaluation and fallback stay paused until you resume."
 }

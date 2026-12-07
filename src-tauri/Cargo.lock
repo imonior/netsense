@@ -2232,7 +2232,7 @@ dependencies = [
 
 [[package]]
 name = "netsense"
-version = "2.1.2"
+version = "2.1.3"
 dependencies = [
  "chrono",
  "ed25519-dalek",

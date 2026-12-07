@@ -4,6 +4,12 @@ NetSense 的所有重要變更都記錄於此。格式依據
 [Keep a Changelog](https://keepachangelog.com/)，本專案遵循
 [語意化版本](https://semver.org/)。
 
+## [2.1.3] - 2026-12-07
+
+### Changed
+
+- **手動套用現在會釘住所套用的設定，直到明確解除。** 托盤/編輯器的 `apply_profile` 過去把判定權立刻交回自動評估：未命中的 Profile 下發 ELSE 分支後，備援（或下一輪評估）隨即覆蓋，點一下看起來根本不持久。現在提交成功的手動套用與「設為 DHCP」一樣進入手動接管：自動評估、備援、健康監測與常駐動作全部停擺，托盤橫幅寫明釘住的是哪條設定的哪一支。失敗或回滾的套用絕不釘住。`resume_automation` 與 `probe_network` 解除釘住；探測復用同一條套用鏈路但刻意不釘住；點「設為 DHCP」則用 DHCP 接管取代釘住。網路指紋變化仍然不會解除任何接管。（`frontend/popup.html`、`src-tauri/src/engine.rs`）
+
 ## [2.1.2] - 2026-11-30
 
 ### Changed

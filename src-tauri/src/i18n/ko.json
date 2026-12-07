@@ -754,5 +754,8 @@
   "popup.hold_banner": "수동으로 DHCP를 선택했습니다. 자동 감지가 비활성화되며, 재개할 때까지 프로필과 폴백이 적용되지 않습니다.",
   "popup.resume": "자동 감지 재개",
   "popup.disable": "비활성화",
-  "popup.enable": "활성화"
+  "popup.enable": "활성화",
+  "engine.pinned": "{name}({branch})을 고정했습니다. 재개할 때까지 자동 평가가 중단됩니다.",
+  "notify.pin_done": "{name}({branch})을 고정했습니다. 재개할 때까지 자동 평가가 실행되지 않습니다.",
+  "popup.hold_pinned_banner": "수동 적용: {name}({branch})이 고정되었습니다. 재개할 때까지 자동 평가와 폴백이 적용되지 않습니다."
 }

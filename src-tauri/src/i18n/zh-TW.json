@@ -754,5 +754,8 @@
   "popup.hold_banner": "已手動選擇 DHCP，自動探測已停用。恢復前設定與備援都不會生效。",
   "popup.resume": "恢復自動探測",
   "popup.disable": "停用",
-  "popup.enable": "啟用"
+  "popup.enable": "啟用",
+  "engine.pinned": "已釘住 {name}（{branch}），自動評估已暫停，直到恢復。",
+  "notify.pin_done": "已釘住 {name}（{branch}）。恢復前自動評估不會執行。",
+  "popup.hold_pinned_banner": "已手動釘住 {name}（{branch}）。恢復前自動評估與備援都不會生效。"
 }

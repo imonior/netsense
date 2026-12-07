@@ -224,8 +224,13 @@
     <button class="ub-rel" id="ub-rel" data-i18n="popup.release_page">Release Page</button>
   </div>
 
-  <!-- 手动 DHCP 接管期间的常驻提醒。停用时自动探测/兜底全部不跑，用户必须有一个
-       一眼可见的出口恢复 —— 不能只靠网络变化（那正是救急时最常发生的抖动）。 -->
+  <!-- Persistent banner for a manual takeover (DHCP or a pinned manual apply):
+       automatic evaluation and fallback are suspended, so there must be a visible
+       way out instead of waiting for a network change (exactly the churn that
+       happens while rescuing or pinning). render() switches the wording by source.
+       手动接管期间的常驻提醒（DHCP 或手动应用后钉住的 Profile）：停用时自动评估/
+       兜底全部不跑，用户必须有一个一眼可见的出口恢复 —— 不能靠网络变化（那正是
+       救急与钉住时最常发生的抖动）。文案在 render() 里按接管来源切换。 -->
   <div class="hold-bar" id="hold-bar" hidden>
     <span class="hb-dot"></span>
     <span class="hb-text" id="hold-text" data-i18n="popup.hold_banner">Manual DHCP selected - automatic detection is disabled. Profiles and fallback will not apply until you resume it.</span>
@@ -429,9 +434,24 @@
       const connected = !!st.connected;
       document.getElementById("dot").className = "dot" + (connected ? " on" : "");
       const eng = engOf(data);
-      // DHCP 手动接管：常驻提醒 + 恢复按钮。用引擎视图里的显式标志，
-      // 不让前端拿「有没有生效配置」猜（暂停期间可能仍有旧的 active 判定残留）。
+      // Manual takeover (DHCP or pinned apply): banner + resume button. Use the
+      // explicit engine flag; never guess from "is something active" (a stale
+      // active decision may survive the pause). The wording follows takeover.kind:
+      // a pinned apply names the profile and branch so the wait is explainable.
+      // 手动接管（DHCP 或钉住的手动应用）：常驻提醒 + 恢复按钮。用引擎视图里的
+      // 显式标志，不让前端拿「有没有生效配置」猜（暂停期间可能仍有旧的 active 判定残留）。
+      // 文案按 takeover.kind 分流：钉住时说出是哪条配置的哪一支，用户才知道自己在等什么。
       document.getElementById("hold-bar").hidden = !eng.automation_held;
+      const pinned = !!(eng.takeover && eng.takeover.kind === "pinned");
+      const holdText = document.getElementById("hold-text");
+      const holdKey = pinned ? "popup.hold_pinned_banner" : "popup.hold_banner";
+      holdText.dataset.i18n = holdKey;
+      holdText.textContent = t(holdKey);
+      if (pinned) {
+        holdText.textContent = holdText.textContent
+          .replace("{name}", eng.takeover.name || "")
+          .replace("{branch}", eng.takeover.branch || "");
+      }
 
       const dec = eng.state || {};
       const pv = document.getElementById("v-profile");
@@ -884,7 +904,7 @@
       }
     }
 
-    /// 恢复自动探测：解除 DHCP 手动接管。结果由 `netsense://action` toast 出来，
+    /// 恢复自动探测：解除手动接管（DHCP 或钉住的手动应用）。结果由 `netsense://action` toast 出来，
     /// 面板随 status 广播（引擎重新评估后会发）刷新，这里也主动刷一次保证提醒立刻消失。
     async function resumeAutomation() {
       try {

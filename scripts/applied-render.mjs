@@ -56,6 +56,8 @@ const STRINGS = {
   'popup.applied_nochange': 'No network parameters were changed',
   'popup.time': 'Time',
   'popup.close': 'Close',
+  'popup.hold_banner': 'Manual DHCP selected - automatic detection is disabled. Profiles and fallback will not apply until you resume it.',
+  'popup.hold_pinned_banner': 'Manual apply: {name} ({branch}) is pinned. Automatic evaluation and fallback stay paused until you resume.',
   'status.ssid': 'SSID',
   'popup.mac': 'MAC',
   'popup.ip': 'IPv4',
@@ -77,6 +79,8 @@ window.__TAURI__ = {
           dns: '223.5.5.5', v6mode: 'automatic', connected: true,
         },
         v6mode: 'automatic',
+        theme: window.__POPUP_THEME__ || 'dark',
+        engine: window.__POPUP_ENGINE__ || null,
         });
       }
       if (cmd === 'get_interfaces') return JSON.stringify([
@@ -165,6 +169,62 @@ for (const scenario of ["evaluation-during-slow-sample", "targeted-resend"]) {
   }
   await rp.close();
 }
+
+// —— Tray popup: the persistent takeover banner must switch wording by source. ——
+// 托盘面板：常驻横幅必须按接管来源切文案（钉住 / DHCP / 无接管）。
+const POPUP_FILE = "/Users/imonior/Documents/GitHub/netsense/frontend/popup.html";
+const mkEngine = (takeover, held) => ({
+  state: { state: "no_active" },
+  automation_held: held,
+  takeover,
+  profiles: [],
+  conflict: [],
+  workers: [],
+  warnings: [],
+  fallback_active: false,
+  snapshot: {},
+});
+const pp = await browser.newPage({ viewport: { width: 360, height: 620 } });
+const popupErrors = [];
+pp.on("console", (m) => { if (m.type() === "error") popupErrors.push(m.text()); });
+pp.on("pageerror", (e) => popupErrors.push("pageerror: " + e.message));
+await pp.addInitScript(
+  (engine) => { window.__POPUP_ENGINE__ = engine; },
+  mkEngine({ kind: "pinned", name: "Office", branch: "ELSE" }, true),
+);
+await pp.addInitScript(STUB);
+await pp.goto(pathToFileURL(POPUP_FILE).href, { waitUntil: "load" });
+await pp.waitForFunction(() => (window.__NS_LISTENERS__["netsense://status"] || []).length > 0);
+await pp.waitForFunction(() => {
+  const bar = document.getElementById("hold-bar");
+  return bar && !bar.hidden && document.getElementById("hold-text").textContent.includes("Office");
+});
+const pinnedText = ((await pp.textContent("#hold-text")) || "").trim();
+if (!pinnedText.includes("Office") || !pinnedText.includes("ELSE")) {
+  fail.push(`pinned banner: expected profile + branch, got "${pinnedText}"`);
+}
+await pp.screenshot({ path: "/tmp/appliedtest/popup-pinned.png" });
+await pp.evaluate(() => {
+  window.__POPUP_THEME__ = "light";
+  window.__dispatch("netsense://status", {});
+});
+await pp.waitForFunction(() => document.documentElement.dataset.theme === "light");
+await pp.screenshot({ path: "/tmp/appliedtest/popup-pinned-light.png" });
+await pp.evaluate((engine) => {
+  window.__POPUP_ENGINE__ = engine;
+  window.__dispatch("netsense://status", {});
+}, mkEngine({ kind: "dhcp" }, true));
+await pp.waitForFunction(
+  () => document.getElementById("hold-text").textContent.includes("Manual DHCP selected"),
+);
+await pp.evaluate((engine) => {
+  window.__POPUP_ENGINE__ = engine;
+  window.__dispatch("netsense://status", {});
+}, mkEngine(null, false));
+await pp.waitForFunction(() => document.getElementById("hold-bar").hidden);
+if (popupErrors.length) fail.push(`popup console errors: ${JSON.stringify(popupErrors)}`);
+await pp.screenshot({ path: "/tmp/appliedtest/popup-takeover.png" });
+await pp.close();
 
 await browser.close();
 

@@ -754,5 +754,8 @@
   "popup.hold_banner": "手動で DHCP を選択しました。自動検出は無効です。再開するまでプロファイルとフォールバックは適用されません。",
   "popup.resume": "自動検出を再開",
   "popup.disable": "無効化",
-  "popup.enable": "有効化"
+  "popup.enable": "有効化",
+  "engine.pinned": "「{name}」({branch}) を固定しました。再開するまで自動評価は停止します。",
+  "notify.pin_done": "「{name}」({branch}) を固定しました。再開するまで自動評価は実行されません。",
+  "popup.hold_pinned_banner": "手動適用:「{name}」({branch}) を固定中です。再開するまで自動評価とフォールバックは適用されません。"
 }

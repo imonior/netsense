@@ -4,6 +4,12 @@ All notable changes to NetSense are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.3] - 2026-12-07
+
+### Changed
+
+- **Manual apply now pins the applied configuration until it is explicitly released.** A tray/editor `apply_profile` used to hand control straight back to automatic evaluation: a non-matching profile applied its ELSE branch, then the fallback (or the next evaluation) overwrote it, so the click looked non-persistent. A committed apply now enters a manual takeover alongside "Set DHCP": automatic evaluation, fallback, health monitoring and persistent workers stay suspended, and the tray banner names the pinned profile and branch. Failed or rolled-back applies are never pinned. `resume_automation` and `probe_network` release the pin; probing reuses the same apply chain but deliberately does not pin, and "Set DHCP" replaces the pin with the DHCP takeover. A network-fingerprint change still never releases a takeover. (`frontend/popup.html`, `src-tauri/src/engine.rs`)
+
 ## [2.1.2] - 2026-11-30
 
 ### Changed
