@@ -4,6 +4,12 @@ NetSense のすべての重要な変更をここに記録する。形式は
 [Keep a Changelog](https://keepachangelog.com/) に基づき、本プロジェクトは
 [セマンティックバージョニング](https://semver.org/) に準拠する。
 
+## [2.1.5] - 2026-12-07
+
+### Fixed
+
+- **macOS の 3B 候補リストに表示されるプリンター名が、表示言語に関係なくシステム設定と一致するようになりました。** `lpstat -l -p` のラベルはすべて Apple CUPS 独自の gettext で翻訳され、日本語・中国語の環境では `LC_ALL=C` でも `打印机_10_20_20_30闲置…` / `描述：` のように出力されます。そのため英語キーワードのパーサーは一台も認識できず、エディターは生の CUPS キュー名（`_10_20_20_30`）にフォールバックしていました。macOS ではキュー名を `lpstat -l -e` の URI から（`ipp://localhost/printers/` で DNS-SD の一時キューを除外）、人間向けの名前を `system_profiler SPPrintersDataType -json` から取得するようにしました。後者のキーは英語で固定され、値は日本語・中国語・韓国語など任意の言語です。両者はまず共有するデバイス URI で完全一致させ、見つからない場合のみ正規化した ASCII 名キーで対応付けます。キーが衝突したり一致しない場合はキュー名に戻るため、書き込み先を推測することはありません。これにより、CUPS のキュー名に表示名にはない接尾辞が付く場合（`HP_Smart_Tank_510_series` と `HP Smart Tank 510`）も正しく表示されます。既定フラグは全角コロンにも対応します。（`src-tauri/src/platform.rs`、`src-tauri/src/platform/macos.rs`、`DEVELOPMENT.md`）
+
 ## [2.1.3] - 2026-12-07
 
 ### Changed

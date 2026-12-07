@@ -4,6 +4,12 @@ NetSense의 모든 주요 변경 사항을 여기에 기록합니다. 형식은
 [Keep a Changelog](https://keepachangelog.com/)를 따르며, 이 프로젝트는
 [의미론적 버전](https://semver.org/)을 준수합니다。
 
+## [2.1.5] - 2026-12-07
+
+### Fixed
+
+- **macOS의 3B 후보 목록 프린터 이름이 표시 언어와 무관하게 시스템 설정과 일치합니다.** `lpstat -l -p`의 모든 레이블은 Apple CUPS 자체 gettext로 번역되므로, 한국어·중국어 환경에서는 `LC_ALL=C`로도 `打印机_10_20_20_30闲置…` / `描述：`처럼 출력됩니다. 영어 키워드 파서는 한 대도 인식하지 못해 편집기는 원시 CUPS 큐 이름(`_10_20_20_30`)으로 폴백했습니다. macOS에서는 큐 이름을 `lpstat -l -e`의 URI에서(`ipp://localhost/printers/`로 DNS-SD 임시 큐 제외), 사람이 읽는 이름은 `system_profiler SPPrintersDataType -json`에서 가져옵니다. 후자의 키는 영어로 고정되어 있고 값은 한국어·중국어·일본어 등 모든 언어일 수 있습니다. 두 값은 먼저 공유하는 장치 URI로 정확히 짝지우고, 없으면 정규화된 ASCII 이름 키를 사용합니다. 키가 겹치거나 짝이 맞지 않으면 큐 이름으로 돌아가므로 기록 대상을 추측하지 않습니다. 이로써 CUPS 큐 이름에 표시 이름에는 없는 접미사가 붙는 경우(`HP_Smart_Tank_510_series`와 `HP Smart Tank 510`)도 올바르게 표시됩니다. 기본 프린터 표시는 전각 콜론도 인식합니다. (`src-tauri/src/platform.rs`, `src-tauri/src/platform/macos.rs`, `DEVELOPMENT.md`)
+
 ## [2.1.3] - 2026-12-07
 
 ### Changed

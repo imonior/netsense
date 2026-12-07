@@ -4,6 +4,12 @@ All notable changes to NetSense are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.5] - 2026-12-07
+
+### Fixed
+
+- **macOS printer names in the 3B candidate list now match System Settings on any display language.** `lpstat -l -p` translates every label through Apple's gettext catalog — even `LC_ALL=C` still prints `打印机_10_20_20_30闲置…` / `描述：` on a Chinese-language Mac, so the English keyword parser found no printers and the editor fell back to the raw CUPS queue name (`_10_20_20_30`). The macOS path now builds the list from `lpstat -l -e` URIs (queue names; the `ipp://localhost/printers/` marker filters DNS-SD destinations) and takes the human name from `system_profiler SPPrintersDataType -json`, whose keys are fixed English while values may be Chinese, Japanese, Korean or any other language. Queue names and display names are paired first on the exact device URI shared by both sources, then on a normalized ASCII name key; a colliding or failed match falls back to the queue name, so the write target is never guessed. This also covers queues whose names carry a suffix the display name lacks (`HP_Smart_Tank_510_series` vs `HP Smart Tank 510`). The default marker also accepts a fullwidth colon. (`src-tauri/src/platform.rs`, `src-tauri/src/platform/macos.rs`, `DEVELOPMENT.md`)
+
 ## [2.1.3] - 2026-12-07
 
 ### Changed

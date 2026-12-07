@@ -14,6 +14,8 @@
 use crate::config::model::{NetworkTarget, RouteConfig};
 use crate::config::{Mode, NetworkConfig, V6Mode};
 use serde::Serialize;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::process::Command;
 #[cfg(windows)]
@@ -1345,12 +1347,216 @@ pub(crate) fn printers_from_lpstat(long_out: &str, names: &str, default_out: &st
     list
 }
 
+/// Normalize a queue name into a fallback pairing key: keep ASCII alphanumerics only, drop
+/// dots, underscores, spaces and hyphens. CUPS stores `10.20.20.30` as `_10_20_20_30`, which
+/// normalizes to the same key as the System Settings name `10.20.20.30`.
+///
+/// 把队列名归一成兜底配对键：只留 ASCII 字母数字，其余（点 / 下划线 / 空格 / 连字符）
+/// 全丢。CUPS 把 `10.20.20.30` 存成 `_10_20_20_30`，归一化后与系统设置里的
+/// `10.20.20.30` 相等。
+///
+/// This is only a **fallback**: a CUPS queue may carry a suffix the display name lacks
+/// (`HP_Smart_Tank_510_series` → `HP Smart Tank 510`), so the exact device URI is tried first.
+/// Chinese / Japanese / Korean characters are dropped, leaving only ASCII fragments; an
+/// ambiguous normalized key is deliberately not used, so a machine is never mislabeled.
+/// 归一化只是**兜底**：CUPS 队列名可能比显示名多一截后缀
+/// （`HP_Smart_Tank_510_series` 对 `HP Smart Tank 510`），因此先按设备 URI 精确配对。
+/// 中文 / 日文 / 韩文字符会被丢掉，只留 ASCII 片段；归一化键撞车时宁可不配，也不能把
+/// A 机器的名字贴到 B 机器上。
+fn printer_pair_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// A display name from `system_profiler`, plus its default flag.
+/// `system_profiler` 给出的显示名与默认标记。
+#[derive(Clone)]
+struct PrinterDisplay {
+    name: String,
+    is_default: bool,
+}
+
+/// Build a map whose duplicate keys map to `None` instead of an arbitrary first winner:
+/// two printers normalizing to the same name must never get each other's label.
+/// 构造映射时把重复键写成 `None`，而不是随便取第一条：归一后撞名的两台机器绝不共用标签。
+fn insert_unique_display(
+    map: &mut HashMap<String, Option<PrinterDisplay>>,
+    key: String,
+    value: PrinterDisplay,
+) {
+    if key.is_empty() {
+        return;
+    }
+    match map.entry(key) {
+        Entry::Occupied(mut e) => {
+            e.insert(None);
+        }
+        Entry::Vacant(e) => {
+            e.insert(Some(value));
+        }
+    }
+}
+
+/// Read the names shown in System Settings from `system_profiler SPPrintersDataType -json`.
+///
+/// The keys (`_name` / `default` / `uri`) are fixed English while the **values** are localized —
+/// that is exactly why this source beats `lpstat -l -p`: CUPS translates even the `Description:`
+/// key (`LC_ALL=C` cannot stop it on macOS), whereas `system_profiler`'s structure never changes.
+/// Returns two maps: device-URI key and normalized-name key, both to the same display record.
+///
+/// 从 `system_profiler SPPrintersDataType -json` 的输出里取「系统设置显示的名字」。
+/// 键名（`_name` / `default` / `uri`）由 macOS 写死成英文，**值**才是本地化的 —— 这正是它比
+/// `lpstat -l -p` 可靠的地方：CUPS 连 `Description:` 这个键都翻译（且 `LC_ALL=C` 压不住），
+/// 而 `system_profiler` 的结构不会随界面语言变。返回两张映射：设备 URI 键与归一化名字键，
+/// 都指向同一份显示记录。
+#[allow(dead_code)] // Linux 腿不调用
+fn printer_display_names(
+    json: &str,
+) -> (
+    HashMap<String, Option<PrinterDisplay>>,
+    HashMap<String, Option<PrinterDisplay>>,
+) {
+    let mut by_uri = HashMap::new();
+    let mut by_name = HashMap::new();
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+        return (by_uri, by_name);
+    };
+    let Some(rows) = root.get("SPPrintersDataType").and_then(|v| v.as_array()) else {
+        return (by_uri, by_name);
+    };
+    for row in rows {
+        let Some(name) = row.get("_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let display = PrinterDisplay {
+            name: name.to_string(),
+            is_default: row
+                .get("default")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("yes")),
+        };
+        insert_unique_display(&mut by_name, printer_pair_key(name), display.clone());
+        if let Some(uri) = row.get("uri").and_then(|v| v.as_str()) {
+            insert_unique_display(&mut by_uri, uri.trim().to_ascii_lowercase(), display);
+        }
+    }
+    (by_uri, by_name)
+}
+
+/// Build the printer list from language-independent sources (macOS).
+///
+/// - `long_entries` — `lpstat -l -e`: one `name type URI…` per line. The **type word
+///   (`permanent` / `network`) and the URIs are CUPS-internal tokens, never translated** —
+///   that is the stable way to tell a user-configured queue from a DNS-SD browsed destination:
+///   only the former carries `ipp://localhost/printers/<name>` in its URI.
+/// - `names` — bare `lpstat -e` list, fallback when the whole `-l -e` parse yields nothing.
+/// - `default_out` — `lpstat -d`: text after the last (possibly fullwidth `：`) colon.
+/// - `display_json` — `system_profiler SPPrintersDataType -json`: human names, default flags
+///   and device URIs.
+///
+/// 用语言无关的数据源组出打印机清单（macOS）。
+/// - `long_entries` —— `lpstat -l -e`：每行「名字 类型 URI…」。**类型词（`permanent` /
+///   `network`）与 URI 都是 CUPS 内部标识，不随界面语言翻译** —— 这才是能稳定区分
+///   「用户配置的队列」与「DNS-SD 浏览出来的临时队列」的判据：只有前者的 URI 里带
+///   `ipp://localhost/printers/<队列名>`。
+/// - `names` —— `lpstat -e` 裸名单，作为 `lpstat -l -e` 整段解析失败时的兜底。
+/// - `default_out` —— `lpstat -d`：取最后一个（可能是全角 `：` 的）冒号之后。
+/// - `display_json` —— `system_profiler SPPrintersDataType -json`：人话名字、默认标记与设备 URI。
+///
+/// The queue name always comes from `lpstat` (that is what `lpoptions -d` writes); the display
+/// name only fills `info`. Pairing prefers the exact device URI shared by both sources
+/// (`ipps://…` / `dnssd://…`), then falls back to a normalized name key. An ambiguous key is
+/// never used, and a failed match falls back to the queue name — the write target is not guessed.
+/// 队列名始终来自 `lpstat`（`lpoptions -d` 下发要的就是它），显示名只作 `info`；
+/// 配对优先用两边共有的设备 URI（`ipps://…` / `dnssd://…`）精确匹配，再退回归一化名字键。
+/// 撞车的键一律不用，配不上就回落队列名 —— 绝不猜下发目标。
+#[allow(dead_code)] // Linux leg does not call this / Linux 腿不调用
+pub(crate) fn printers_from_structured(
+    long_entries: &str,
+    names: &str,
+    default_out: &str,
+    display_json: &str,
+) -> Vec<PrinterInfo> {
+    const LOCAL_QUEUE: &str = "ipp://localhost/printers/";
+    let (by_uri, by_name) = printer_display_names(display_json);
+    let display_for = |name: &str, device_uri: Option<&str>| -> (Option<String>, bool) {
+        // The device URI is the only exact identity: queue names may carry a suffix the
+        // System Settings name lacks, while the URI is byte-for-byte shared by both sources.
+        // 设备 URI 是唯一精确身份：队列名可能比系统设置里的名字多一截后缀，
+        // 而 URI 在两边逐字相同。
+        let hit = device_uri
+            .and_then(|u| by_uri.get(&u.trim().to_ascii_lowercase()))
+            .or_else(|| by_name.get(&printer_pair_key(name)))
+            .and_then(Option::as_ref);
+        hit.map(|d| (Some(d.name.clone()), d.is_default))
+            .unwrap_or((None, false))
+    };
+    let mut list: Vec<PrinterInfo> = long_entries
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|line| {
+            let uri = line.split_whitespace().find(|t| t.contains(LOCAL_QUEUE))?;
+            let name = uri.rsplit('/').next().unwrap_or("").to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let device_uri = line
+                .split_whitespace()
+                .find(|t| t.contains("://") && !t.contains(LOCAL_QUEUE));
+            let (info, sp_default) = display_for(&name, device_uri);
+            Some(PrinterInfo {
+                name,
+                info,
+                is_default: sp_default,
+            })
+        })
+        .collect();
+    if list.is_empty() {
+        // Nothing parsed from `-l -e`: fall back to the bare list so the dropdown is not empty.
+        // `-l -e` 一行都没认出来：退回裸名单，至少下拉不空。
+        list = names
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|name| {
+                let (info, _) = display_for(name, None);
+                PrinterInfo {
+                    info,
+                    name: name.to_string(),
+                    is_default: false,
+                }
+            })
+            .collect();
+    }
+    let def = lpstat_default(default_out);
+    for p in &mut list {
+        // system_profiler is the more reliable default flag (a localized `lpstat -d`
+        // translates the whole sentence; only the trailing destination name is usable).
+        // system_profiler 的默认标记更可靠（中文 `lpstat -d` 的整句被翻译，只有尾部
+        // 目的地名可用）；它说不是默认时，再用 `lpstat -d` 的名字补一次。
+        if !p.is_default && def.as_deref() == Some(p.name.as_str()) {
+            p.is_default = true;
+        }
+    }
+    list
+}
+
 /// 解析 `lpstat -l -p` 的长格式：队列名 + 人话标签（说明 · 位置）。
 ///
 /// 段首靠「第一个词是 printer/class、第二个词是队列名、后面跟 `is`」来认，缩进行才装
 /// 说明与位置 —— 段首不缩进，所以缩进本身就是「这行属于上一台」的信号。
 /// 关键字按英文匹配（调用方已用 `run_env` 钉住 C locale），值本身可以是任何语言。
-#[allow(dead_code)] // 同上
+///
+/// ⚠️ Apple CUPS on macOS ignores even `LC_ALL=C` and localizes the entire `lpstat -l -p`
+/// output (`打印机%s闲置` / `描述：`), so this parser recognizes nothing there — which is why
+/// macOS uses [`printers_from_structured`]. This function is kept for Linux only.
+/// macOS 的 Apple CUPS 连 `LC_ALL=C` 都不认，`lpstat -l -p` 会整句本地化
+/// （`打印机%s闲置` / `描述：`），这里一条都解析不出 —— 那是 macOS 改走
+/// [`printers_from_structured`] 的原因。本函数只留给 Linux。
+#[allow(dead_code)] // 可能只在 Linux 腿调用
 fn lpstat_long_printers(long_out: &str) -> Vec<PrinterInfo> {
     #[derive(Default)]
     struct Row {
@@ -1433,10 +1639,18 @@ pub(crate) fn printer_label(name: &str, description: &str, location: &str) -> Op
 }
 
 /// 见 [`printers_from_lpstat`]：`lpstat -d` 那一行里的目的地名。
+///
+/// Accept both halfwidth `:` and fullwidth `：`: a localized CUPS translates the sentence
+/// but leaves the destination name itself unchanged after the last colon.
+/// 半角 `:` 与全角 `：` 都要认：本地化后的 CUPS 会把整句提示换成中文/日文，
+/// 目的地名本身不变，且它在最后一个冒号之后。
 #[allow(dead_code)] // 调用方同上
 fn lpstat_default(out: &str) -> Option<String> {
-    let line = out.lines().find(|l| l.contains(':'))?;
-    let tail = line.rsplit(':').next()?.trim();
+    let line = out.lines().find(|l| l.contains(':') || l.contains('：'))?;
+    let tail = line
+        .rsplit([':', '：'])
+        .next()?
+        .trim();
     (!tail.is_empty()).then(|| tail.to_string())
 }
 
@@ -1814,7 +2028,7 @@ mod tests {
     use super::{
         app_letters, decode_nm_nameservers, extract_mac_loose, prefers_dark_from_defaults,
         prefers_dark_from_gsettings, prefers_dark_from_reg, printer_label, printers_from_lpstat,
-        provider_in, sh_q, tunnel_name_eq, vpn_app_for, TunnelTarget,
+        printers_from_structured, provider_in, sh_q, tunnel_name_eq, vpn_app_for, TunnelTarget,
     };
 
     #[test]
@@ -2073,6 +2287,109 @@ printer CanonG3860 is disabled.
                 ("CanonG3860", Some("CanonG3860 · XSMS"), true),
             ]
         );
+    }
+
+    /// On macOS `lpstat` localizes entire lines (verified on a Chinese Mac: the header
+    /// becomes `打印机_10_20_20_30闲置…` and the field `描述：`), so human names now come
+    /// from `system_profiler -json`. This pins the contract with Chinese / Japanese /
+    /// Korean / English display names: queue names from lpstat, names from system_profiler,
+    /// DNS-SD browsed destinations excluded, and queue-name suffixes paired by device URI.
+    /// macOS 上 `lpstat` 的整句输出会被本地化（本机中文系统实测：段首
+    /// `打印机_10_20_20_30闲置…`、字段 `描述：`），所以人话名字改走
+    /// `system_profiler -json`。这里用中文 / 日文 / 韩文 / 英文四种显示名钉住
+    /// 「队列名来自 lpstat、显示名来自 system_profiler、DNS-SD 临时队列被排除，
+    /// 队列名多一截后缀时按设备 URI 配对」。
+    #[test]
+    fn the_structured_printer_list_survives_any_display_language() {
+        // Real captured shape: `-l -e` URIs and type words never get translated.
+        // 真实抓到的形状：`lpstat -l -e` 的 URI 与类型词不随语言翻译。
+        let entries = "\
+_10_20_20_30 permanent ipp://localhost/printers/_10_20_20_30 ipps://10.20.20.30/ipp/print
+_10_30_30_30 permanent ipp://localhost/printers/_10_30_30_30 ipps://10.30.30.30/ipp/print
+HP_LaserJet_M104w_01502A_ network none ipp://HP%20LaserJet%20M104w%20(01502A)._ipp._tcp.local./
+CanonG3860 permanent ipp://localhost/printers/CanonG3860 dnssd://CanonG3860._ipps._tcp.local./
+HP_Smart_Tank_510_series permanent ipp://localhost/printers/HP_Smart_Tank_510_series dnssd://HP%20Smart%20Tank%20510%20series%20%5BE3402D%5D._ipps._tcp.local./
+";
+        // A Chinese system uses a fullwidth colon in `lpstat -d`; taking the last colon still works.
+        // 中文系统里 `lpstat -d` 用的是全角冒号；取最后一个冒号之后的逻辑仍成立。
+        let default = "系统默认目的位置：_10_20_20_30\n";
+        let names = "_10_20_20_30\n_10_30_30_30\nCanonG3860\nHP_LaserJet_M104w_01502A_\nHP_Smart_Tank_510_series\n";
+
+        // Chinese display name (real value from this machine); the HP row is the case where
+        // the queue name has a `series` suffix that the display name does not.
+        // 中文显示名（本机真实值）；HP 那行是「队列名比显示名多一截后缀」的真实案例。
+        let zh = "{\"SPPrintersDataType\":[\
+{\"_name\":\"10.20.20.30\",\"default\":\"yes\",\"uri\":\"ipps://10.20.20.30/ipp/print\"},\
+{\"_name\":\"10.30.30.30\",\"default\":\"no\",\"uri\":\"ipps://10.30.30.30/ipp/print\"},\
+{\"_name\":\"CanonG3860\",\"default\":\"no\",\"uri\":\"dnssd://CanonG3860._ipps._tcp.local./\"},\
+{\"_name\":\"HP Smart Tank 510\",\"default\":\"no\",\"uri\":\"dnssd://HP%20Smart%20Tank%20510%20series%20%5BE3402D%5D._ipps._tcp.local./\"}]}";
+        let list = printers_from_structured(entries, names, default, zh);
+        let got: Vec<(&str, Option<&str>, bool)> = list
+            .iter()
+            .map(|p| (p.name.as_str(), p.info.as_deref(), p.is_default))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("_10_20_20_30", Some("10.20.20.30"), true),
+                ("_10_30_30_30", Some("10.30.30.30"), false),
+                ("CanonG3860", Some("CanonG3860"), false),
+                (
+                    "HP_Smart_Tank_510_series",
+                    Some("HP Smart Tank 510"),
+                    false
+                ),
+            ],
+            "DNS-SD 的 network 队列不得出现；后缀不同的队列须按设备 URI 配上显示名"
+        );
+
+        // Japanese / Korean display names: non-ASCII characters still pair on the normalized
+        // ASCII fragment, and the original value is passed through to the UI verbatim.
+        // 日文 / 韩文显示名：值含非 ASCII 文字时归一键仍能配上（ASCII 片段相同），
+        // 显示名原样透传给界面。键名固定英文，值是什么语言都不影响解析。
+        let ja = "{\"SPPrintersDataType\":[\
+{\"_name\":\"10.20.20.30 機械\",\"default\":\"yes\"}]}";
+        let l = printers_from_structured(entries, names, default, ja);
+        assert_eq!(l[0].name, "_10_20_20_30", "队列名永远来自 lpstat");
+        assert_eq!(l[0].info.as_deref(), Some("10.20.20.30 機械"));
+        let ko = "{\"SPPrintersDataType\":[\
+{\"_name\":\"10.30.30.30 프린터\",\"default\":\"no\"}]}";
+        let l = printers_from_structured(entries, names, default, ko);
+        assert_eq!(l[1].name, "_10_30_30_30");
+        assert_eq!(l[1].info.as_deref(), Some("10.30.30.30 프린터"));
+    }
+
+    /// A normalized-name collision must not attach one printer's label to another. The exact
+    /// device URI still wins; with no URI to disambiguate, both fall back to the queue name.
+    /// 归一化名字撞车时不能把 A 机器的名字贴到 B 机器：设备 URI 精确匹配优先，
+    /// 没有 URI 可区分时一律回落队列名。
+    #[test]
+    fn ambiguous_display_names_are_never_guessed() {
+        let entries = "\
+P1 permanent ipp://localhost/printers/P1 ipps://10.0.0.1/ipp/print
+P2 permanent ipp://localhost/printers/P2 ipps://10.0.0.2/ipp/print
+";
+        let json = "{\"SPPrintersDataType\":[\
+{\"_name\":\"P-1\",\"uri\":\"ipps://10.0.0.1/ipp/print\"},\
+{\"_name\":\"P_1\",\"uri\":\"ipps://10.0.0.2/ipp/print\"}]}";
+        let list = printers_from_structured(entries, "", "", json);
+        assert_eq!(list[0].info.as_deref(), Some("P-1"));
+        assert_eq!(list[1].info.as_deref(), Some("P_1"));
+        let bare = printers_from_structured("", "P1\nP2\n", "", json);
+        assert_eq!(bare[0].info, None);
+        assert_eq!(bare[1].info, None);
+    }
+
+    /// A missing or broken `system_profiler` result must not drop the list: labels fall back
+    /// to queue names.
+    /// `system_profiler` 拿不到（命令失败 / JSON 坏掉）时仍有完整清单，只是标签回落队列名。
+    #[test]
+    fn a_missing_display_source_keeps_the_queue_names() {
+        let entries = "_10_20_20_30 permanent ipp://localhost/printers/_10_20_20_30 ipps://10.20.20.30/ipp/print\n";
+        let l = printers_from_structured(entries, "", "", "not json");
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].name, "_10_20_20_30");
+        assert_eq!(l[0].info, None);
     }
 
     /// 长格式一行都没解析出来时（输出形状被改版），退回 `-e` 的裸名单：宁可少标签，

@@ -242,7 +242,7 @@ Cross-platform implementation notes:
 | Pick app (3B1) | `osascript` `choose file of type {"APPL"}`; the user's cancel is exit −128 → `Ok(None)` | WinForms `OpenFileDialog` on a `-Sta` PowerShell; the filter comes from `pal.pick_app_filter` | `zenity --file-selection`, falling back to `kdialog --getopenfilename`; neither installed → `pal.no_file_dialog` |
 | Pick script (3B1) | `osascript` `choose file` (no type filter: scripts may have no extension); cancel −128 → `Ok(None)` | WinForms `OpenFileDialog` on `-Sta` PowerShell, `pal.pick_script_filter` | `zenity --file-selection` → `kdialog --getopenfilename`; neither → `pal.no_file_dialog` |
 | Pick script folder (Settings) | `osascript` `choose folder`; cancel −128 → `Ok(None)` | WinForms `FolderBrowserDialog` on `-Sta` PowerShell | `zenity --file-selection --directory` → `kdialog --getexistingdirectory`; neither → `pal.no_file_dialog` |
-| List printers (3B1) | `lpstat -e` + `lpstat -d` (CUPS client) | `Get-CimInstance Win32_Printer` (`Name`, `Default`) | `lpstat -e` + `lpstat -d` (same parser as macOS) |
+| List printers (3B1) | `lpstat -l -e` (queue names, excludes DNS-SD destinations) + `system_profiler SPPrintersDataType -json` (human names shown in System Settings, ~0.1s) + `lpstat -d` | `Get-CimInstance Win32_Printer` (`Name`, `Default`) | `lpstat -e` + `lpstat -d` (the older text parser; C locale is enough on Linux) |
 | Set default printer (3B1) | `lpoptions -d <name>` → `~/.cups/lpoptions` | `Invoke-CimMethod -MethodName SetDefaultPrinter` | `lpoptions -d <name>` → `~/.cups/lpoptions` |
 | Tunnel state (3B2) | `scutil --nc list` (WireGuard for macOS registers each tunnel as a NEVPN config, so it shows up there too) | `Get-NetAdapter` (CIM; the adapter **description** carries the provider hint) | `nmcli -t connection show` → fall back to `ip link show <dev>` |
 | Connect tunnel (3B2) | `scutil --nc start <label>` | `wireguard.exe /installtunnelservice <conf>` for WireGuard, `rasdial <name>` for system VPN | `nmcli connection up <name>` → `ip link set <name> up` |
@@ -260,9 +260,22 @@ comes from `lpstat -d`, i.e. the destination CUPS resolves for this user — it 
 action itself always targets the printer **by name**, so a disagreement there can never send the write
 to the wrong machine.
 
-Two parser details carry weight. The default's name is taken from the text **after the last colon** in
-`lpstat -d`, never by matching its English label: CUPS translates that sentence, and a locale-dependent
-parse would quietly report "no default" on a localized system. On Windows the name is compared with
+Two parser details carry weight. The default's name is taken from the text **after the last colon**
+(halfwidth `:` or fullwidth `：`) in `lpstat -d`, never by matching its English label: CUPS translates
+that sentence, and a locale-dependent parse would quietly report "no default" on a localized system.
+**macOS does not use `lpstat -l -p` for the human-readable name at all.** Apple's CUPS translates every
+label through its own gettext catalog — `LC_ALL=C` does not help (verified on a Chinese-language mac:
+the header becomes `打印机_10_20_20_30闲置…` and `Description:` becomes `描述：`, so the English parser
+finds zero printers and the UI falls back to the raw queue name). The queue names come from the URIs in
+`lpstat -l -e` (`ipp://localhost/printers/<name>` marks a user-configured queue and excludes DNS-SD
+browsed destinations; both the type word and the URI are stable) and the names shown in the UI come from
+`system_profiler SPPrintersDataType -json`, whose **keys** are fixed English while its **values** may be
+in any language. Pairing prefers the device URI shared by both sources (`ipps://…` / `dnssd://…`):
+a permanent CUPS queue can carry a suffix the System Settings name lacks (`HP_Smart_Tank_510_series`
+vs `HP Smart Tank 510`), so a normalized name key (ASCII alphanumerics only, so `_10_20_20_30`
+matches `10.20.20.30`) is only a fallback. A colliding key is never used and a failed match falls
+back to the queue name — the write target is never guessed.
+On Windows the name is compared with
 `Where-Object { $_.Name -eq $want }` rather than a WQL `-Filter`, which keeps the user-supplied name
 inside a single PowerShell string literal — one less layer of quoting for a value that comes from a
 config file.
@@ -1275,11 +1288,14 @@ Logs: the **user log dir** (`paths::user_log_dir()`, see §10.2) when it is writ
   outside the allow-list is reported rather than run),
   `automation::persistent` (the self-overlap gate opens on both the panic and the finish path, a stop ends
   the sliced sleep, one report per state change, a superseded generation is not attributed, start order),
-  `platform` (MAC parsing, `printers_from_lpstat` — one default marked, and that default taken from the
-  text after the last colon rather than from an English label, so a localized CUPS cannot silently read
-  as "no default" — and `printer_label`, which must keep a **subject**: a description that just repeats
-  the queue name leaves `Queue · Location`, never a bare location, because a list of room numbers is not
-  a list of printers — `sh_q` shell-escaping
+  `platform` (MAC parsing, `printers_from_lpstat` / `printers_from_structured` — one default marked,
+  taken from the text after the last colon rather than from an English label so a localized CUPS cannot
+  silently read as "no default"; the structured path pairs CUPS queue names with `system_profiler`
+  display names on the exact device URI (normalized ASCII name is fallback only; collisions are
+  refused) and must survive Chinese/Japanese/Korean values, while `printer_label` must keep a
+  **subject**: a description that just repeats the queue name leaves
+  `Queue · Location`, never a bare location, because a list of room numbers is not a list of printers —
+  `sh_q` shell-escaping
   round-trip, the op list a `NetworkConfig` compiles to — an absent `dns` key emits no DNS operation
   while `dns: ""` still emits the clear), `update` (https-only urls; an occupied temp name failing
   instead of being reused; a same-named symlink not being followed; the private file / dir / script

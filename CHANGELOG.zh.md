@@ -4,6 +4,12 @@ NetSense 的所有重要变更记录于此。格式基于
 [Keep a Changelog](https://keepachangelog.com/)，本项目遵循
 [语义化版本](https://semver.org/)。
 
+## [2.1.5] - 2026-12-07
+
+### Fixed
+
+- **macOS 上 3B 候选列表的打印机名称现在与系统设置一致，且不受系统显示语言影响。** `lpstat -l -p` 的每个标签都走 Apple CUPS 自己的 gettext 本地化——中文系统下即使 `LC_ALL=C` 仍输出「打印机_10_20_20_30闲置…」/「描述：」，英文关键字解析器一台都认不出，编辑器只能回落成 CUPS 队列名 `_10_20_20_30`。macOS 现在改从 `lpstat -l -e` 的 URI 取队列名（用 `ipp://localhost/printers/` 排除 DNS-SD 临时队列），从 `system_profiler SPPrintersDataType -json` 取人话名字——它的键名固定英文，值可以是中文、日文、韩文或任意语言。两侧先按共有的设备 URI 精确配对，再退回归一化的 ASCII 名字键；撞键或配不上就回落队列名，绝不猜下发目标。这样也覆盖了 CUPS 队列名比显示名多一截后缀的情况（`HP_Smart_Tank_510_series` 对 `HP Smart Tank 510`）；默认标记也兼容全角冒号。（`src-tauri/src/platform.rs`、`src-tauri/src/platform/macos.rs`、`DEVELOPMENT.md`）
+
 ## [2.1.3] - 2026-12-07
 
 ### Changed

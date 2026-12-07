@@ -2,7 +2,9 @@
 //!
 //! 依赖系统命令：`networksetup` / `ipconfig` / `route` / `arp` / `ping` / `curl`，
 //! 以及 `airport`（RSSI/BSSID）、`scutil --nc`（VPN/WireGuard 隧道清单与连接）、
-//! `lpstat` / `lpoptions`（打印机清单与用户默认）与 `osascript`（授权框提权）。
+//! `lpstat` / `lpoptions` / `system_profiler -json`（打印机清单与用户默认）与
+//! `osascript`（授权框提权）。打印机人话名字必须走 `system_profiler`，见
+//! [`Self::list_printers`] 的说明。
 //!
 //! ⚠️ **SSID / 信号的来源随 macOS 版本被逐步收紧，单一来源必然在某代系统上失效**
 //! 面板 SSID 空白、菜单里信号缺失这类故障的根因就是只取一个来源：
@@ -39,7 +41,7 @@
 
 use super::{
     dedupe_sort_apps, extract_mac, extract_mac_loose, parse_kv, poll_ssid_watch,
-    prefers_dark_from_defaults, printers_from_lpstat, run, run_env,
+    prefers_dark_from_defaults, printers_from_structured, run, run_env,
     sh_q, timeout_secs, AppEntry, C_LOCALE, Health, InterfaceStatus, MAX_ROUTES_PER_IFACE, NetworkPlatform, PrinterInfo, PrivChannel,
     ProbeTarget,
     TunnelTarget, WatcherHandle,
@@ -2863,12 +2865,34 @@ impl NetworkPlatform for MacPlatform {
     }
 
     fn list_printers(&self) -> Vec<PrinterInfo> {
-        // 三条命令各司其职（为什么主清单换成 `-l -p`，见 `printers_from_lpstat`）。任何一条
-        // 拿不到都按空文本继续：`-l -p` 失败时还有 `-e` 兜底，默认行失败只是没人亮。
-        let long = run_env("lpstat", &["-l", "-p"], &C_LOCALE).unwrap_or_default();
+        // Human names must not come from `lpstat -l -p`: Apple CUPS translates every line
+        // (including the `Description:` key) into the system language and ignores `LC_ALL=C` —
+        // on a Chinese Mac the header becomes `打印机_10_20_20_30闲置…`, so the English parser
+        // recognizes nothing and the UI falls back to the raw queue name. Use three
+        // language-independent sources instead (see `printers_from_structured`): `-l -e` URIs
+        // give queue names and exclude DNS-SD destinations, `system_profiler -json` gives the
+        // names shown in System Settings (fixed English keys), and `-d` supplies the default.
+        // A failed command is treated as empty text: URIs still give a list, only labels fall back.
+        // 人话名字不来自 `lpstat -l -p`：Apple CUPS 把整句输出（连 `Description:` 这个
+        // 键）都按系统语言翻译，`LC_ALL=C` 都压不住 —— 中文系统上段首变成
+        // `打印机_10_20_20_30闲置…`，解析一条都认不出，只能回落队列名。
+        // 改走三条语言无关的数据源（见 `printers_from_structured`）：
+        // `-l -e` 的 URI 给队列名并排除 DNS-SD 临时队列，`system_profiler -json` 给
+        // 系统设置里显示的名字（键名固定英文），`-d` 补默认标记。
+        // 任何一条拿不到都按空文本继续：有 URI 就有清单，只是标签可能回落队列名。
+        let entries = run_env("lpstat", &["-l", "-e"], &C_LOCALE).unwrap_or_default();
         let names = run_env("lpstat", &["-e"], &C_LOCALE).unwrap_or_default();
         let default = run_env("lpstat", &["-d"], &C_LOCALE).unwrap_or_default();
-        printers_from_lpstat(&long, &names, &default)
+        // A 0.1s structured query (not the 1~4s SPAirPortDataType Wi-Fi one); failure falls
+        // back to the bare name list.
+        // 0.1s 的结构化查询（不是 WiFi 那个 1~4s 的 SPAirPortDataType）；失败就回落裸名单。
+        let display = run_env(
+            "system_profiler",
+            &["SPPrintersDataType", "-json"],
+            &C_LOCALE,
+        )
+        .unwrap_or_default();
+        printers_from_structured(&entries, &names, &default, &display)
     }
 
     fn set_default_printer(&self, printer: &str) -> Result<(), String> {
